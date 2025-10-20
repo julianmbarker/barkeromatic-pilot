@@ -1,523 +1,378 @@
-/* RiSE Systems: Barker-o-matic™ — app.js (v0.8.1 full)
-   - Setup (consultants, DCC/Non-DCC with suggestions + reorder)
-   - Rota (allocations with pills; Mon–Fri toggle; week tabs; sticky)
-   - Jobplans viewer (consultant dropdown, weekends, week tabs, tables)
-   - Import/Export (ALL JSON, Rota CSV, Consultants CSV/JSON)
-   - Undo/Redo, localStorage; Boot banner
-*/
-
 (function(){
-  "use strict";
+  // ---- Boot marker so you can see JS actually ran
+  window.addEventListener('DOMContentLoaded', function(){
+    var b=document.getElementById('boot');
+    if(b){ var t=new Date().toTimeString().split(' ')[0]; b.textContent='JS OK at '+t; }
+    var bar=document.getElementById('bootbar'); if(bar){ bar.classList.add('show'); bar.textContent='Boot: all systems go ✅  @ '+(new Date().toLocaleTimeString()); }
+  });
 
-  // Boot banner
-  const boot = document.getElementById('boot');
-  const t = new Date();
-  const hh = String(t.getHours()).padStart(2,'0');
-  const mm = String(t.getMinutes()).padStart(2,'0');
-  const ss = String(t.getSeconds()).padStart(2,'0');
-  if(boot){ boot.textContent = `JS OK @ ${hh}:${mm}:${ss}`; }
-  const bootbar = document.getElementById('bootbar');
-  if(bootbar){ bootbar.classList.add('show'); bootbar.textContent = `Boot: all systems go ✅ @ ${hh}:${mm}:${ss}`; }
+  // ---- Helpers: input behaviour & downloads
+  function enhanceInput(input){
+    if(!input) return;
+    if(input.type==='number'){
+      // stop accidental increments when scrolling over number inputs
+      input.addEventListener('wheel', e=>{ e.preventDefault(); }, {passive:false});
+    }
+    // allow normal text selection without dragging rows
+    input.addEventListener('mousedown', e=> e.stopPropagation());
+  }
 
-  // Utilities
-  const qs  = (s, r=document)=>r.querySelector(s);
-  const qsa = (s, r=document)=>Array.from(r.querySelectorAll(s));
-  const ce  = (tag, props={})=>Object.assign(document.createElement(tag), props);
-  const csvEscape = s => `"${String(s??'').replace(/"/g,'""')}"`;
+  function timestamp(){
+    // Local time, zero-padded, safe for filenames
+    const d = new Date();
+    const z = n => String(n).padStart(2,'0');
+    return `${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())}-${z(d.getHours())}-${z(d.getMinutes())}`;
+  }
+  function safeName(s){
+    return (s||'barkeromatic').replace(/[^a-z0-9\-\_ ]/gi,' ').trim().replace(/\s+/g,'-').toLowerCase();
+  }
+  function download(text, name, mime){ const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([text],{type:mime})); a.download=name; a.click(); URL.revokeObjectURL(a.href); }
 
-  // State
-  const KEY = 'rise-barkeromatic-v081';
-  const def = {
-    cycleWeeks: 8,
-    rotaTitle: '',
-    consultants: [],        // [{id,name,initials,color}]
-    areas: [],              // [{id,type:'DCC'|'NonDCC',name,session?,pa,color}]
-    alloc: {},              // { [week]: { [areaId]: {Mon:'JMB'|'ECL'|'' , Tue:... } } }
-    currentWeek: 1,
-    monFriOnly: false,
-    // Jobplans UI
-    _jpSelectId: '',
-    _jpShowWeekends: false
-  };
-  let state = load();
-  const undoStack = [];
-  const redoStack = [];
-
-  function load(){
+  // ---- History (Undo/Redo)
+  // NOTE: keep base KEY stable so your saved data works across versions
+  const KEY="bom_pilot_state";
+  // migrate from older keys if present
+  (function migrate(){
     try{
-      const raw = localStorage.getItem(KEY);
-      return raw ? JSON.parse(raw) : JSON.parse(JSON.stringify(def));
-    }catch(e){ return JSON.parse(JSON.stringify(def)); }
-  }
-  function save(){ localStorage.setItem(KEY, JSON.stringify(state)); }
-  function saved(){ save(); const b=qs('#savedBadge'); if(b){ b.style.opacity=1; setTimeout(()=>b.style.opacity=.6, 350);} }
-  function pushHistory(){ undoStack.push(JSON.stringify(state)); if(undoStack.length>200) undoStack.shift(); redoStack.length=0; }
-
-  function toast(msg){ const t=qs('#toast'); if(!t) return; t.textContent=msg; t.classList.add('show'); setTimeout(()=>t.classList.remove('show'),1400); }
-  function ensureId(prefix='id'){ return prefix+'_'+Math.random().toString(36).slice(2,9); }
-  function dayKeys(){ return state.monFriOnly ? ['Mon','Tue','Wed','Thu','Fri'] : ['Mon','Tue','Wed','Thu','Fri','Sat','Sun']; }
-  function consultantKey(c){ return c.id || c.initials || c.name || ''; }
-
-  // Tabs
-  qsa('nav.tabs .tab').forEach(btn=>{
-    btn.addEventListener('click', ()=>{
-      qsa('nav.tabs .tab').forEach(b=>b.classList.remove('active'));
-      btn.classList.add('active');
-      const tab=btn.dataset.tab;
-      qsa('main > section').forEach(sec=>sec.style.display = (sec.id===tab) ? '' : 'none');
-      if(tab==='week'){ renderWeekTabs(); renderWeekTables(); renderTitle(); }
-      if(tab==='jobplans'){ renderJobplans(); }
-    });
-  });
-
-  // Undo/Redo
-  qs('#undoBtn')?.addEventListener('click', ()=>{
-    if(!undoStack.length) return;
-    redoStack.push(JSON.stringify(state));
-    state = JSON.parse(undoStack.pop());
-    save(); renderAll(); toast('Undone');
-  });
-  qs('#redoBtn')?.addEventListener('click', ()=>{
-    if(!redoStack.length) return;
-    undoStack.push(JSON.stringify(state));
-    state = JSON.parse(redoStack.pop());
-    save(); renderAll(); toast('Redone');
-  });
-
-  // -------- Setup bindings
-  function bindSetup(){
-    const title = qs('#rotaTitle');
-    const weeks = qs('#weeks');
-    if(title){
-      title.value = state.rotaTitle || '';
-      title.oninput = ()=>{ pushHistory(); state.rotaTitle = title.value; saved(); renderTitle(); };
-    }
-    if(weeks){
-      weeks.innerHTML=''; for(let i=1;i<=15;i++) weeks.appendChild(ce('option',{value:String(i),textContent:String(i)}));
-      weeks.value = String(state.cycleWeeks||8);
-      weeks.onchange = ()=>{ pushHistory(); state.cycleWeeks=Number(weeks.value)||8; if(state.currentWeek>state.cycleWeeks) state.currentWeek=1; saved(); renderWeekTabs(); renderWeekTables(); renderJobplans(); };
-    }
-    qs('#exportTop')?.addEventListener('click', exportAllJSON);
-    qs('#importTop')?.addEventListener('change', importAllJSON);
-  }
-
-  // -------- Consultants table
-  function renderConsultants(){
-    const tbody = qs('#ctable tbody'); if(!tbody) return;
-    tbody.innerHTML = '';
-    (state.consultants||[]).forEach((c, idx)=>{
-      if(!c.id) c.id = consultantKey(c) || ensureId('c');
-
-      const tr = ce('tr');
-
-      // # with six-dot look + Up/Down
-      const td0 = ce('td',{className:'dragcell'});
-      const dots = ce('span',{className:'dragdots',textContent:'••••••'});
-      const up = ce('button',{className:'btn ghost',textContent:'↑',style:'padding:2px 8px;height:28px'});
-      const dn = ce('button',{className:'btn ghost',textContent:'↓',style:'padding:2px 8px;height:28px;margin-left:4px'});
-      up.onclick = ()=>{ if(idx>0){ pushHistory(); const [x]=state.consultants.splice(idx,1); state.consultants.splice(idx-1,0,x); saved(); renderConsultants(); renderWeekTables(); renderJobplans(); } };
-      dn.onclick = ()=>{ if(idx<state.consultants.length-1){ pushHistory(); const [x]=state.consultants.splice(idx,1); state.consultants.splice(idx+1,0,x); saved(); renderConsultants(); renderWeekTables(); renderJobplans(); } };
-      td0.append(dots, up, dn); tr.appendChild(td0);
-
-      // Name
-      const td1 = ce('td'); const inpN = ce('input',{value:c.name||'',placeholder:'Full name'});
-      inpN.oninput = ()=>{ pushHistory(); c.name = inpN.value; saved(); renderWeekTables(); renderJobplans(); };
-      td1.appendChild(inpN); tr.appendChild(td1);
-
-      // Initials
-      const td2 = ce('td'); const inpI = ce('input',{value:c.initials||'',placeholder:'ABC',maxLength:5});
-      inpI.oninput = ()=>{ pushHistory(); c.initials = inpI.value; saved(); renderWeekTables(); renderJobplans(); };
-      td2.appendChild(inpI); tr.appendChild(td2);
-
-      // Colour
-      const td3 = ce('td'); const inpC = ce('input',{type:'color',value:c.color||'#9CA3AF'});
-      inpC.oninput = ()=>{ pushHistory(); c.color = inpC.value; saved(); renderWeekTables(); renderJobplans(); };
-      td3.appendChild(inpC); tr.appendChild(td3);
-
-      // Delete
-      const td4 = ce('td'); const del = ce('button',{className:'btn ghost',textContent:'Delete'});
-      del.onclick = ()=>{ pushHistory(); state.consultants.splice(idx,1); saved(); renderConsultants(); renderWeekTables(); renderJobplans(); };
-      td4.appendChild(del); tr.appendChild(td4);
-
-      tbody.appendChild(tr);
-    });
-
-    qs('#ccount')?.replaceChildren(ce('span',{textContent:`(${state.consultants?.length||0})`}));
-
-    const add = qs('#addConsultant');
-    if(add){ add.onclick = ()=>{ pushHistory(); (state.consultants ||= []).push({id:ensureId('c'),name:'',initials:'',color:'#9CA3AF'}); saved(); renderConsultants(); }; }
-  }
-
-  // -------- Areas tables (with suggestions + reorder)
-  function buildNameDatalists(){
-    const dccDL = qs('#dccNames'); const ndcDL = qs('#ndccNames');
-    if(!dccDL || !ndcDL) return;
-    const dnames = new Set(), ndnames = new Set();
-    (state.areas||[]).forEach(a=>{ if(a.type==='DCC' && a.name) dnames.add(a.name); if(a.type!=='DCC' && a.name) ndnames.add(a.name); });
-    dccDL.innerHTML=''; ndcDL.innerHTML='';
-    dnames.forEach(n=>dccDL.appendChild(ce('option',{value:n})));
-    ndnames.forEach(n=>ndcDL.appendChild(ce('option',{value:n})));
-  }
-
-  function renderAreas(){
-    renderAreaTable('DCC', qs('#dcct tbody'), true);
-    renderAreaTable('NonDCC', qs('#ndcct tbody'), false);
-    buildNameDatalists();
-  }
-
-  function renderAreaTable(kind, tbody, isDCC){
-    if(!tbody) return;
-    const list = (state.areas||[]).filter(a=>a.type===kind);
-    tbody.innerHTML='';
-    list.forEach((a, idx)=>{
-      if(!a.id) a.id = ensureId(isDCC?'d':'n');
-      const tr = ce('tr');
-
-      // # + Up/Down
-      const td0 = ce('td',{className:'dragcell'});
-      const dots = ce('span',{className:'dragdots',textContent:'••••••'});
-      const up = ce('button',{className:'btn ghost',textContent:'↑',style:'padding:2px 8px;height:28px'});
-      const dn = ce('button',{className:'btn ghost',textContent:'↓',style:'padding:2px 8px;height:28px;margin-left:4px'});
-      up.onclick = ()=>{ const arr=(state.areas||[]).filter(x=>x.type===kind); const all=state.areas;
-        const globalIdx = all.findIndex(x=>x===list[idx]); if(globalIdx<=0) return;
-        pushHistory();
-        // find prev SAME kind to swap with
-        for(let j=globalIdx-1;j>=0;j--){
-          if(all[j].type===kind){ const tmp=all[globalIdx]; all[globalIdx]=all[j]; all[j]=tmp; break; }
+      if(!localStorage.getItem(KEY)){
+        const candidates = ["bom_pilot_state_v079","bom_pilot_state_v078","bom_pilot_state_v077"];
+        for(const k of candidates){
+          const v = localStorage.getItem(k);
+          if(v){ localStorage.setItem(KEY, v); break; }
         }
-        saved(); renderAreas(); renderWeekTables(); renderJobplans();
-      };
-      dn.onclick = ()=>{ const all=state.areas; const globalIdx = all.findIndex(x=>x===list[idx]); if(globalIdx<0) return;
-        pushHistory();
-        for(let j=globalIdx+1;j<all.length;j++){
-          if(all[j].type===kind){ const tmp=all[globalIdx]; all[globalIdx]=all[j]; all[j]=tmp; break; }
-        }
-        saved(); renderAreas(); renderWeekTables(); renderJobplans();
-      };
-      td0.append(dots, up, dn); tr.appendChild(td0);
-
-      // Name (with suggestions)
-      const td1 = ce('td');
-      const inpN = ce('input',{value:a.name||'', placeholder:isDCC?'Cardiac Theatre 1':'Teaching'});
-      inpN.setAttribute('list', isDCC ? 'dccNames' : 'ndccNames');
-      inpN.oninput = ()=>{ pushHistory(); a.name = inpN.value; saved(); buildNameDatalists(); renderWeekTables(); renderJobplans(); };
-      td1.appendChild(inpN); tr.appendChild(td1);
-
-      if(isDCC){
-        // Session
-        const tdS = ce('td'); const sel = ce('select');
-        ['am','pm','eve'].forEach(s=>sel.appendChild(ce('option',{value:s,textContent:s})));
-        sel.value = a.session || 'am';
-        sel.onchange = ()=>{ pushHistory(); a.session = sel.value; saved(); };
-        tdS.appendChild(sel); tr.appendChild(tdS);
       }
+    }catch(_){}
+  })();
 
-      // PA
-      const tdP = ce('td'); const num = ce('input',{type:'number',step:'0.25',value: a.pa ?? (isDCC?1.0:0.5)});
-      num.oninput = ()=>{ pushHistory(); a.pa = Number(num.value)||0; saved(); };
-      tdP.appendChild(num); tr.appendChild(tdP);
+  let historyStack=[], redoStack=[];
+  function pushHistory(){ historyStack.push(JSON.stringify(state)); if(historyStack.length>100) historyStack.shift(); redoStack=[]; saved(); }
+  function undo(){ if(historyStack.length===0) return; redoStack.push(JSON.stringify(state)); state=JSON.parse(historyStack.pop()); save(); renderAll(); saved(); }
+  function redo(){ if(redoStack.length===0) return; historyStack.push(JSON.stringify(state)); state=JSON.parse(redoStack.pop()); save(); renderAll(); saved(); }
+  document.addEventListener('DOMContentLoaded', function(){
+    const u=document.getElementById('undoBtn'), r=document.getElementById('redoBtn');
+    if(u) u.onclick=undo; if(r) r.onclick=redo;
+  });
 
-      // Colour
-      const tdC = ce('td'); const col = ce('input',{type:'color',value:a.color||'#E5E7EB'});
-      col.oninput = ()=>{ pushHistory(); a.color=col.value; saved(); renderWeekTables(); renderJobplans(); };
-      tdC.appendChild(col); tr.appendChild(tdC);
+  // ---- State
+  const def={"cycleWeeks":8,"rotaTitle":"","consultants":[],"areas":[],"alloc":{},"currentWeek":1,"monFriOnly":false};
+  let state=load();
+  function load(){ try{ const raw=localStorage.getItem(KEY); return raw?JSON.parse(raw):JSON.parse(JSON.stringify(def)); }catch(e){return JSON.parse(JSON.stringify(def));} }
+  function save(){ localStorage.setItem(KEY, JSON.stringify(state)); }
+  function toast(m){ const t=document.getElementById('toast'); if(!t) return; t.textContent=m; t.classList.add('show'); setTimeout(()=>t.classList.remove('show'),1100); }
+  function saved(){ save(); const b=document.getElementById('savedBadge'); if(!b) return; b.style.opacity=.6; }
 
-      // Delete
-      const tdD = ce('td'); const del = ce('button',{className:'btn ghost',textContent:'Delete'});
-      del.onclick = ()=>{ pushHistory(); state.areas = (state.areas||[]).filter(x=>x.id!==a.id);
-        // clear any allocations for this area
-        Object.keys(state.alloc||{}).forEach(w=>{ if(state.alloc[w]?.[a.id]) delete state.alloc[w][a.id]; });
-        saved(); renderAreas(); renderWeekTables(); renderJobplans();
-      };
-      tdD.appendChild(del); tr.appendChild(tdD);
+  // ---- Tabs
+  document.addEventListener('DOMContentLoaded', function(){
+    document.querySelectorAll('.tab').forEach(b=> b.addEventListener('click', ()=>{
+      document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active')); b.classList.add('active');
+      document.querySelectorAll('main > section').forEach(s=> s.style.display='none'); document.getElementById(b.dataset.tab).style.display='block'; renderAll();
+    }));
+  });
 
-      tbody.appendChild(tr);
-    });
+  // ---- Reset
+  document.addEventListener('DOMContentLoaded', function(){
+    const btn=document.getElementById('resetApp');
+    if(btn) btn.onclick=()=>{ if(confirm("Reset app and clear all data?")){ localStorage.removeItem(KEY); location.reload(); } };
+  });
 
-    // Add buttons
-    const addBtn = isDCC ? qs('#addDCC') : qs('#addNonDCC');
-    if(addBtn){
-      addBtn.onclick = ()=>{
-        pushHistory();
-        (state.areas ||= []).push({
-          id: ensureId(isDCC?'d':'n'),
-          type: kind,
-          name: isDCC ? 'Cardiac Theatre' : 'Teaching',
-          session: isDCC ? 'am' : undefined,
-          pa: isDCC ? 1.0 : 0.5,
-          color: isDCC ? '#FFE58A' : '#E5E7EB'
-        });
-        saved(); renderAreas(); renderWeekTables(); renderJobplans();
-      };
+  // ---- Global import/export (ALL) with auto-named filename
+  document.addEventListener('DOMContentLoaded', function(){
+    const ex=document.getElementById('exportTop'), im=document.getElementById('importTop');
+    if(ex) ex.onclick=()=> {
+      const base = safeName(state.rotaTitle || 'barkeromatic');
+      const name = `${base}-${timestamp()}.json`;
+      download(JSON.stringify(state,null,2), name, "application/json");
+    };
+    if(im) im.onchange=(e)=>importAll(e.target.files[0]);
+  });
+
+  // ---- Setup bindings
+  function bindSetup(){
+    const weeksSel=document.getElementById('weeks');
+    if(weeksSel && weeksSel.options.length===0){
+      for(let i=1;i<=15;i++){ const o=document.createElement('option'); o.value=i; o.textContent=i; weeksSel.appendChild(o); }
+    }
+    const rt=document.getElementById('rotaTitle');
+    if(rt){
+      rt.value=state.rotaTitle||"";
+      enhanceInput(rt);
+      rt.oninput=(e)=>{ pushHistory(); state.rotaTitle=e.target.value; renderTitle(); };
+    }
+    if(weeksSel){
+      weeksSel.value=state.cycleWeeks;
+      weeksSel.onchange=()=>{ pushHistory(); state.cycleWeeks=Number(weeksSel.value); if(state.currentWeek>state.cycleWeeks) state.currentWeek=state.cycleWeeks; renderWeekTabs(); renderWeekTables(); renderTitle(); };
     }
   }
 
-  // -------- Week tabs + title + Mon–Fri
-  function renderWeekTabs(){
-    const wrap = qs('#weekTabs'); if(!wrap) return;
-    wrap.innerHTML = '';
-    const max = Number(state.cycleWeeks||8);
-    for(let w=1; w<=max; w++){
-      const b = ce('button',{textContent:`week ${w}`});
-      if(w===Number(state.currentWeek||1)) b.classList.add('active');
-      b.onclick = ()=>{ pushHistory(); state.currentWeek = w; saved(); renderWeekTabs(); renderWeekTables(); renderJobplans(); };
-      wrap.appendChild(b);
-    }
-    const mf = qs('#mfOnly');
-    if(mf){ mf.checked = !!state.monFriOnly; mf.onchange = ()=>{ pushHistory(); state.monFriOnly = !!mf.checked; saved(); renderWeekTables(); renderJobplans(); }; }
-  }
-  function renderTitle(){
-    const t = qs('#titleLoz'); if(!t) return;
-    const title = state.rotaTitle || 'Rota';
-    t.textContent = `${title} — week ${state.currentWeek}`;
-  }
+  // ---- Consultants table
+  function renderConsultants(){
+    const tb=document.querySelector('#ctable tbody'); if(!tb) return; tb.innerHTML="";
+    const ccount=document.getElementById('ccount'); if(ccount) ccount.textContent=`(${state.consultants.length})`;
+    state.consultants.forEach((c,i)=>{
+      const tr=document.createElement('tr');
+      tr.innerHTML=`<td class="drag" title="drag to reorder">⋮⋮</td>
+                    <td><input value="${c.name||""}"></td>
+                    <td><input value="${c.initials||""}"></td>
+                    <td><input type="color" value="${c.color||"#0EA5E9"}"></td>
+                    <td><button class="btn ghost">Remove</button></td>`;
+      const handle=tr.children[0];
+      const nm=tr.children[1].firstChild;
+      const ins=tr.children[2].firstChild;
+      const col=tr.children[3].firstChild;
+      const rm=tr.children[4].firstChild;
 
-  // -------- Rota tables (editable)
-  function buildRotaTable(isDCC){
-    const tbl = ce('table',{className:'grid'});
-    const thead = ce('thead'); const trh = ce('tr');
-    trh.appendChild(ce('th',{textContent:'Area'}));
-    dayKeys().forEach(d=>trh.appendChild(ce('th',{textContent:d})));
-    thead.appendChild(trh); tbl.appendChild(thead);
+      [nm,ins,col].forEach(inp=>{
+        enhanceInput(inp);
+        inp.addEventListener('focus', ()=> handle.draggable=false);
+        inp.addEventListener('blur',  ()=> handle.draggable=true);
+      });
 
-    const tb = ce('tbody');
-    const areas = (state.areas||[]).filter(a=>isDCC ? a.type==='DCC' : a.type==='NonDCC');
+      nm.oninput=()=>{ pushHistory(); c.name=nm.value; };
+      ins.oninput=()=>{ pushHistory(); c.initials=ins.value; renderWeekTables(); };
+      col.oninput=()=>{ pushHistory(); c.color=col.value; renderWeekTables(); };
 
-    const week = String(state.currentWeek||1);
-    state.alloc[week] ||= {};
+      if(rm) rm.onclick=()=>{ pushHistory(); state.consultants.splice(i,1); Object.keys(state.alloc).forEach(k=>{ if(state.alloc[k]===c.id) state.alloc[k]=null; }); renderConsultants(); renderWeekTables(); };
 
-    areas.forEach(a=>{
-      const tr = ce('tr');
-      const chip = ce('span',{className:'areachip', textContent:a.name|| (isDCC?'DCC':'Non-DCC')});
-      chip.style.background = a.color || '#eee'; chip.style.color = '#111';
-      const td0 = ce('td'); td0.appendChild(chip); tr.appendChild(td0);
-
-      dayKeys().forEach(d=>{
-        const td = ce('td',{className:'rota-cell'});
-
-        // Select
-        const sel = ce('select');
-        sel.appendChild(ce('option',{value:'',textContent:'— blank —'}));
-        sel.appendChild(ce('option',{value:'ECL',textContent:'ECL'}));
-        (state.consultants||[]).forEach(c=>{
-          const v = consultantKey(c);
-          sel.appendChild(ce('option',{value:v,textContent:`${(c.initials||'').toUpperCase()} — ${c.name||''}`}));
-        });
-
-        // Visible pill
-        const pillwrap = ce('div',{className:'pillwrap'});
-        const pill = ce('span',{className:'pill'});
-        const dot = ce('span',{className:'dot'});
-        const txt = ce('span',{className:'txt'});
-        const init = ce('span',{className:'init'});
-        const sep  = ce('span',{className:'sep',textContent:'—'});
-        const name = ce('span',{className:'name'});
-        txt.append(init, sep, name); pill.append(dot, txt); pillwrap.appendChild(pill);
-        td.append(pillwrap, sel);
-
-        // value hydrate
-        const wkMap = state.alloc[week][a.id] ||= {};
-        const cur = wkMap[d] || '';
-        sel.value = cur;
-
-        function paint(v){
-          if(!v){ dot.style.background='#ddd'; init.textContent=''; name.textContent=''; sep.style.display='none'; pill.style.opacity=.6; return; }
-          sep.style.display='';
-          if(v==='ECL'){ dot.style.background='#d11'; init.textContent='ECL'; name.textContent='Unfilled session'; pill.style.opacity=1; return; }
-          const c = (state.consultants||[]).find(x=>consultantKey(x)===v);
-          if(c){ dot.style.background=c.color||'#888'; init.textContent=(c.initials||'').toUpperCase(); name.textContent=c.name||''; pill.style.opacity=1; }
-          else { dot.style.background='#aaa'; init.textContent='?'; name.textContent=v; pill.style.opacity=1; }
-        }
-        paint(cur);
-
-        sel.onchange = ()=>{
-          pushHistory();
-          const v = sel.value;
-          state.alloc[week][a.id][d] = v;
-          saved(); paint(v); renderJobplans(); // keep viewer in sync
-        };
-
-        tr.appendChild(td);
+      handle.draggable=true;
+      handle.addEventListener('dragstart', ev=> ev.dataTransfer.setData("text/plain", i.toString()));
+      tr.addEventListener('dragover', ev=>{ ev.preventDefault(); tr.style.outline="2px dashed var(--accent)"; });
+      tr.addEventListener('dragleave', ()=>{ tr.style.outline=""; });
+      tr.addEventListener('drop', ev=>{
+        ev.preventDefault(); tr.style.outline="";
+        const from=parseInt(ev.dataTransfer.getData("text/plain"));
+        const to=i; if(Number.isNaN(from) || from===to) return;
+        pushHistory(); const item=state.consultants.splice(from,1)[0]; state.consultants.splice(to,0,item);
+        renderConsultants(); renderWeekTables();
       });
 
       tb.appendChild(tr);
     });
+  }
+  document.addEventListener('DOMContentLoaded', function(){
+    const add=document.getElementById('addConsultant');
+    if(add) add.onclick=()=>{ pushHistory(); state.consultants.push({id:crypto.randomUUID(),name:`Consultant ${state.consultants.length+1}`,initials:`C${state.consultants.length+1}`,color:"#0EA5E9"}); renderConsultants(); };
+  });
 
-    tbl.appendChild(tb);
-    return tbl;
+  // ---- Areas (DCC / Non-DCC)
+  function renderAreas(){
+    const dT=document.querySelector('#dcct tbody'), nT=document.querySelector('#ndcct tbody'); if(dT) dT.innerHTML=""; if(nT) nT.innerHTML="";
+    (state.areas||[]).filter(a=>a.type==="DCC").forEach((a,idx)=>{
+      const tr=document.createElement('tr');
+      tr.innerHTML=`<td class="drag" title="drag to reorder">⋮⋮</td>
+        <td><input value="${a.name||""}" placeholder="e.g. Cardiac Theatre 1"></td>
+        <td><select><option>am</option><option>pm</option><option>eve</option></select></td>
+        <td><input type="number" step="0.25" value="${a.pa||1}"></td>
+        <td><input type="color" value="${a.color||"#E5E7EB"}"></td>
+        <td><button class="btn ghost">Remove</button></td>`;
+      const handle=tr.children[0];
+      const nm=tr.children[1].firstChild, sess=tr.children[2].firstChild, pa=tr.children[3].firstChild, col=tr.children[4].firstChild, rm=tr.children[5].firstChild;
+      [nm,pa,col].forEach(inp=>{
+        enhanceInput(inp);
+        inp.addEventListener('focus', ()=> handle.draggable=false);
+        inp.addEventListener('blur',  ()=> handle.draggable=true);
+      });
+      sess.value=a.session||"am";
+      nm.oninput=()=>{ pushHistory(); a.name=nm.value; renderWeekTables(); };
+      sess.onchange=()=>{ pushHistory(); a.session=sess.value; renderWeekTables(); };
+      pa.oninput=()=>{ pushHistory(); a.pa=Number(pa.value||0); };
+      col.oninput=()=>{ pushHistory(); a.color=col.value; renderWeekTables(); };
+      rm.onclick=()=>{ pushHistory(); Object.keys(state.alloc).forEach(k=>{ if(k.startsWith(a.id+"__")) delete state.alloc[k]; }); state.areas=state.areas.filter(x=>x!==a); renderAreas(); renderWeekTables(); };
+
+      handle.draggable=true;
+      handle.addEventListener('dragstart', ev=> ev.dataTransfer.setData("text/plain", "DCC:"+idx));
+      tr.addEventListener('dragover', ev=>{ ev.preventDefault(); tr.style.outline="2px dashed var(--accent)"; });
+      tr.addEventListener('dragleave', ()=>{ tr.style.outline=""; });
+      tr.addEventListener('drop', ev=>{
+        ev.preventDefault(); tr.style.outline="";
+        const data=ev.dataTransfer.getData("text/plain"); if(!data.startsWith("DCC:")) return;
+        const from=parseInt(data.split(":")[1]); const to=idx; if(from===to) return;
+        pushHistory();
+        const dcc=state.areas.filter(x=>x.type==="DCC"); const item=dcc.splice(from,1)[0]; dcc.splice(to,0,item);
+        const nd=state.areas.filter(x=>x.type!=="DCC"); state.areas=[...dcc,...nd];
+        renderAreas(); renderWeekTables();
+      });
+      dT.appendChild(tr);
+    });
+    (state.areas||[]).filter(a=>a.type!=="DCC").forEach((a,idx)=>{
+      const tr=document.createElement('tr');
+      tr.innerHTML=`<td class="drag" title="drag to reorder">⋮⋮</td>
+        <td><input value="${a.name||""}" placeholder="e.g. Teaching"></td>
+        <td><input type="number" step="0.25" value="${a.pa||1}"></td>
+        <td><input type="color" value="${a.color||"#FDE68A"}"></td>
+        <td><button class="btn ghost">Remove</button></td>`;
+      const handle=tr.children[0];
+      const nm=tr.children[1].firstChild, pa=tr.children[2].firstChild, col=tr.children[3].firstChild, rm=tr.children[4].firstChild;
+      [nm,pa,col].forEach(inp=>{
+        enhanceInput(inp);
+        inp.addEventListener('focus', ()=> handle.draggable=false);
+        inp.addEventListener('blur',  ()=> handle.draggable=true);
+      });
+      nm.oninput=()=>{ pushHistory(); a.name=nm.value; renderWeekTables(); };
+      pa.oninput=()=>{ pushHistory(); a.pa=Number(pa.value||0); };
+      col.oninput=()=>{ pushHistory(); a.color=col.value; renderWeekTables(); };
+      rm.onclick=()=>{ pushHistory(); Object.keys(state.alloc).forEach(k=>{ if(k.startsWith(a.id+"__")) delete state.alloc[k]; }); state.areas=state.areas.filter(x=>x!==a); renderAreas(); renderWeekTables(); };
+
+      handle.draggable=true;
+      handle.addEventListener('dragstart', ev=> ev.dataTransfer.setData("text/plain", "NDC:"+idx));
+      tr.addEventListener('dragover', ev=>{ ev.preventDefault(); tr.style.outline="2px dashed var(--accent)"; });
+      tr.addEventListener('dragleave', ()=>{ tr.style.outline=""; });
+      tr.addEventListener('drop', ev=>{
+        ev.preventDefault(); tr.style.outline="";
+        const data=ev.dataTransfer.getData("text/plain"); if(!data.startsWith("NDC:")) return;
+        const from=parseInt(data.split(":")[1]); const nd=state.areas.filter(x=>x.type!=="DCC"); const to=idx; if(from===to) return;
+        pushHistory();
+        const item=nd.splice(from,1)[0]; nd.splice(to,0,item);
+        const dcc=state.areas.filter(x=>x.type==="DCC"); state.areas=[...dcc,...nd];
+        renderAreas(); renderWeekTables();
+      });
+      nT.appendChild(tr);
+    });
+  }
+  document.addEventListener('DOMContentLoaded', function(){
+    const ad=document.getElementById('addDCC'), an=document.getElementById('addNonDCC');
+    if(ad) ad.onclick=()=>{ pushHistory(); state.areas.push({id:crypto.randomUUID(),type:"DCC",name:`Theatre ${state.areas.filter(a=>a.type==="DCC").length+1}`,session:"am",pa:1,color:"#E5E7EB"}); renderAreas(); renderWeekTables(); };
+    if(an) an.onclick=()=>{ pushHistory(); state.areas.push({id:crypto.randomUUID(),type:"NonDCC",name:`Non-DCC ${state.areas.filter(a=>a.type!=="DCC").length+1}`,pa:1,color:"#FDE68A"}); renderAreas(); renderWeekTables(); };
+  });
+
+  // ---- Allocation
+  function ensureAlloc(){
+    for(const a of state.areas){
+      for(let w=1; w<=state.cycleWeeks; w++){
+        for(let d=1; d<=7; d++){
+          const k=`${a.id}__week${w}__day${d}`;
+          if(!(k in state.alloc)) state.alloc[k]=null;
+        }
+      }
+    }
+    Object.keys(state.alloc).forEach(k=>{
+      const aid=k.split("__")[0];
+      if(!state.areas.find(a=>a.id===aid)) delete state.alloc[k];
+    });
   }
 
+  function renderWeekTabs(){
+    ensureAlloc();
+    const wrap=document.getElementById('weekTabs'); wrap.innerHTML="";
+    wrap.style.gridTemplateColumns=`repeat(${Math.min(state.cycleWeeks,8)},1fr)`;
+    for(let w=1; w<=state.cycleWeeks; w++){
+      const b=document.createElement('button'); b.textContent="week "+w;
+      if(w===state.currentWeek) b.classList.add('active');
+      b.onclick=()=>{ pushHistory(); state.currentWeek=w; renderWeekTabs(); renderWeekTables(); renderTitle(); };
+      wrap.appendChild(b);
+    }
+  }
+  function renderTitle(){ const base=(state.rotaTitle||"rota"); const t=document.getElementById('titleLoz'); t.textContent=`${base} — week ${state.currentWeek}`; }
+
+  // ---- Rota cells
+  function pillHTML(color, initials, name){
+    const safeInit=(initials||"").toUpperCase(); const safeName=name||"";
+    return `<span class="pill"><span class="dot" style="background:${color}"></span><span class="txt"><span class="init">${safeInit}</span><span class="sep">—</span><span class="name">${safeName}</span></span></span>`;
+  }
+  function paintCell(td, val){
+    td.innerHTML='';
+    const sel=document.createElement('select');
+    sel.appendChild(new Option("ECL (unfilled)","__ECL__"));
+    sel.appendChild(new Option("—",""));
+    state.consultants.forEach(c=>{
+      const txt=(c.initials||"") + (c.name && c.name!==c.initials ? " — "+c.name : "");
+      sel.appendChild(new Option(txt, c.id));
+    });
+    td.appendChild(sel);
+    const pill=document.createElement('div'); pill.className='pillwrap'; td.appendChild(pill);
+    if(val && val.startsWith && val.startsWith("__ECL__")){ pill.innerHTML=pillHTML("#DC2626","ECL","Unfilled"); sel.value="__ECL__"; return; }
+    const c=state.consultants.find(x=>x.id===val);
+    if(c){ pill.innerHTML=pillHTML(c.color||"#888", c.initials, c.name); sel.value=c.id; } else { pill.innerHTML=""; sel.value=""; }
+  }
+  function dayCell(area, d){
+    const td=document.createElement('td'); td.className='rota-cell';
+    const w=state.currentWeek; const key=`${area.id}__week${w}__day${d}`;
+    paintCell(td, state.alloc[key]||"");
+    const sel=td.querySelector('select');
+    sel.onchange=()=>{
+      pushHistory(); state.alloc[key]= sel.value||null;
+      // auto-fill pm when am set for same named area
+      if(area.type==="DCC" && String(area.session||"").toLowerCase()==="am"){
+        const pm = state.areas.find(a=> a.type==="DCC" && String(a.session||"").toLowerCase()==="pm" && String(a.name||"").trim().toLowerCase()===String(area.name||"").trim().toLowerCase());
+        if(pm){ const pmKey=`${pm.id}__week${w}__day${d}`; if(!state.alloc[pmKey]) state.alloc[pmKey]=sel.value||null; }
+      }
+      paintCell(td, state.alloc[key]||"");
+    };
+    td.addEventListener('click', ()=> sel.focus());
+    return td;
+  }
+  function areaRow(area, type, table){
+    const tr=document.createElement('tr'); const nameTd=document.createElement('td');
+    const chip=document.createElement('span'); chip.className='areachip'; chip.textContent=area.name; chip.style.background=area.color||"#E5E7EB";
+    const badge=document.createElement('span'); badge.className='session-badge'; if(type==="DCC") badge.textContent=(area.session||"am");
+    const lwrap=document.createElement('div'); lwrap.className='labelwrap';
+    const left=document.createElement('div'); left.appendChild(chip); if(type==="DCC"){ left.appendChild(document.createTextNode(" ")); left.appendChild(badge); }
+    lwrap.appendChild(left); nameTd.appendChild(lwrap); tr.appendChild(nameTd);
+    const days = state.monFriOnly ? [1,2,3,4,5] : [1,2,3,4,5,6,7];
+    days.forEach(d=> tr.appendChild(dayCell(area, d)));
+    table.appendChild(tr);
+  }
   function renderWeekTables(){
-    const dWrap = qs('#wD'); const nWrap = qs('#wN');
-    if(dWrap){ const t=buildRotaTable(true); dWrap.innerHTML = t.innerHTML; }
-    if(nWrap){ const t=buildRotaTable(false); nWrap.innerHTML = t.innerHTML; }
+    ensureAlloc();
+    const mf=document.getElementById('mfOnly'); mf.checked=!!state.monFriOnly; mf.onchange=()=>{ state.monFriOnly=!!mf.checked; pushHistory(); renderWeekTables(); };
+    const dHead=["Area"], nHead=["Area"]; const days = state.monFriOnly ? ["Mon","Tue","Wed","Thu","Fri"] : ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
+    days.forEach(x=>{ dHead.push(x); nHead.push(x); });
+    const wD=document.getElementById('wD'), wN=document.getElementById('wN'); wD.innerHTML=""; wN.innerHTML="";
+    const thD=document.createElement('thead'); const trD=document.createElement('tr'); dHead.forEach(h=>{ const th=document.createElement('th'); th.textContent=h; trD.appendChild(th); }); thD.appendChild(trD); wD.appendChild(thD);
+    const thN=document.createElement('thead'); const trN=document.createElement('tr'); nHead.forEach(h=>{ const th=document.createElement('th'); th.textContent=h; trN.appendChild(th); }); thN.appendChild(trN); wN.appendChild(thN);
+    const tbD=document.createElement('tbody'); const tbN=document.createElement('tbody');
+    state.areas.filter(a=>a.type==="DCC").forEach(a=> areaRow(a,"DCC",tbD));
+    state.areas.filter(a=>a.type!=="DCC").forEach(a=> areaRow(a,"NonDCC",tbN));
+    wD.appendChild(tbD); wN.appendChild(tbN);
   }
 
-  // -------- Data: Export / Import
-  function exportAllJSON(){
-    const dump = JSON.stringify(state,null,2);
-    const a = ce('a',{href:'data:application/json;charset=utf-8,'+encodeURIComponent(dump),download:'barkeromatic-export.json'}); document.body.appendChild(a); a.click(); a.remove();
-  }
-  function importAllJSON(e){
-    const f=e.target.files?.[0]; if(!f) return;
-    const r=new FileReader();
-    r.onload=()=>{ try{
-      pushHistory(); state = Object.assign({}, def, JSON.parse(String(r.result)));
-      saved(); renderAll(); toast('Imported ALL (JSON)');
-    }catch(err){ alert('Import failed: '+err.message); } };
-    r.readAsText(f); e.target.value='';
-  }
-  qs('#exportAll')?.addEventListener('click', exportAllJSON);
-  qs('#importAll')?.addEventListener('change', importAllJSON);
-  qs('#resetApp')?.addEventListener('click', ()=>{ if(confirm('Reset app to defaults?')){ pushHistory(); state = JSON.parse(JSON.stringify(def)); saved(); renderAll(); } });
-
-  // Consultants CSV/JSON
-  qs('#exportConsultantsCSV')?.addEventListener('click', ()=>{
-    const rows = [['name','initials','color']];
-    (state.consultants||[]).forEach(c=>rows.push([c.name||'', c.initials||'', c.color||'']));
-    const csv = rows.map(r=>r.map(csvEscape).join(',')).join('\n');
-    const a=ce('a',{href:'data:text/csv;charset=utf-8,'+encodeURIComponent(csv),download:'consultants.csv'}); document.body.appendChild(a); a.click(); a.remove();
-  });
-  qs('#exportConsultantsJSON')?.addEventListener('click', ()=>{
-    const dump = JSON.stringify(state.consultants||[], null, 2);
-    const a=ce('a',{href:'data:application/json;charset=utf-8,'+encodeURIComponent(dump),download:'consultants.json'}); document.body.appendChild(a); a.click(); a.remove();
-  });
-  qs('#importConsultantsCSV')?.addEventListener('change', (e)=>{
-    const f=e.target.files?.[0]; if(!f) return; const r=new FileReader();
-    r.onload=()=>{ try{
-      pushHistory();
-      const lines = String(r.result).trim().split(/\r?\n/);
-      const hdr = (lines.shift()||'').split(',').map(s=>s.replace(/^"|"$/g,'').toLowerCase());
-      const ni=hdr.indexOf('name'), ii=hdr.indexOf('initials'), ci=hdr.indexOf('color');
-      const out=[];
-      lines.forEach(line=>{
-        const parts = line.match(/("([^"]|"")*"|[^,]+)/g)||[];
-        const unq = s=>String(s||'').replace(/^"|"$/g,'').replace(/""/g,'"');
-        const name=unq(parts[ni]||''); if(!name) return;
-        out.push({id:ensureId('c'), name, initials:unq(parts[ii]||''), color:unq(parts[ci]||'#9CA3AF')});
-      });
-      state.consultants = out; saved(); renderConsultants(); renderWeekTables(); renderJobplans(); toast('Consultants CSV imported');
-    }catch(err){ alert('Import failed: '+err.message); } };
-    r.readAsText(f); e.target.value='';
-  });
-  qs('#importConsultantsJSON')?.addEventListener('change', (e)=>{
-    const f=e.target.files?.[0]; if(!f) return; const r=new FileReader();
-    r.onload=()=>{ try{
-      pushHistory();
-      const arr = JSON.parse(String(r.result))||[];
-      arr.forEach(c=>{ if(!c.id) c.id = consultantKey(c) || ensureId('c'); });
-      state.consultants = arr; saved(); renderConsultants(); renderWeekTables(); renderJobplans(); toast('Consultants JSON imported');
-    }catch(err){ alert('Import failed: '+err.message); } };
-    r.readAsText(f); e.target.value='';
-  });
-
-  // Rota CSV
-  qs('#exportCSV')?.addEventListener('click', ()=>{
-    const rows = [['week','type','area','day','value']];
-    const weeks = Number(state.cycleWeeks||8);
-    for(let w=1; w<=weeks; w++){
-      const map = state.alloc[String(w)]||{};
-      (state.areas||[]).forEach(a=>{
-        dayKeys().forEach(d=>{
-          const v = map[a.id]?.[d] || '';
-          rows.push([w, a.type, a.name, d, v]);
-        });
-      });
+  // ---- Data tab (export/import) — auto-named full export + CSV
+  document.addEventListener('DOMContentLoaded', function(){
+    const expAll=document.getElementById('exportAll'), impAll=document.getElementById('importAll'), expCsv=document.getElementById('exportCSV');
+    if(expAll) expAll.onclick=()=>{
+      const base = safeName(state.rotaTitle || 'barkeromatic');
+      const name = `${base}-${timestamp()}.json`;
+      download(JSON.stringify(state,null,2), name, "application/json");
+    };
+    function importAll(file){
+      if(!file) return; const r=new FileReader();
+      r.onload=()=>{ try{ const next=JSON.parse(String(r.result)); pushHistory(); state=next; renderAll(); toast("Imported."); }catch(e){ alert("Import failed: "+e.message); } };
+      r.readAsText(file);
     }
-    const csv = rows.map(r=>r.map(csvEscape).join(',')).join('\n');
-    const a=ce('a',{href:'data:text/csv;charset=utf-8,'+encodeURIComponent(csv),download:'rota.csv'}); document.body.appendChild(a); a.click(); a.remove();
-  });
-
-  // -------- Jobplans viewer
-  function jpSelectedConsultant(){
-    const id = state._jpSelectId;
-    return (state.consultants||[]).map(c=>({
-      id: consultantKey(c),
-      name: c.name||'',
-      initials: (c.initials||'').toUpperCase(),
-      color: c.color||'#888'
-    })).find(x=>x.id===id) || null;
-  }
-
-  function renderJobplans(){
-    const sel = qs('#jpConsultantSelect');
-    const jpWE = qs('#jpWeekends');
-    const tabs = qs('#jpWeekTabs');
-    const title = qs('#jpTitle');
-    const tD = qs('#jpWD'); const tN = qs('#jpWN');
-    if(!sel || !jpWE || !tabs || !title || !tD || !tN) return;
-
-    // Build dropdown
-    const list = (state.consultants||[]).map((c,i)=>({ id: consultantKey(c) || String(i), name:c.name||'', initials:(c.initials||'').toUpperCase(), color:c.color||'#888' }));
-    sel.innerHTML=''; list.forEach(c=> sel.appendChild(ce('option',{value:c.id,textContent:`${c.initials?c.initials+' — ':''}${c.name}`})) );
-    if(!state._jpSelectId && list[0]) state._jpSelectId = list[0].id;
-    if(state._jpSelectId && list.find(x=>x.id===state._jpSelectId)) sel.value = state._jpSelectId;
-    sel.onchange = ()=>{ pushHistory(); state._jpSelectId = sel.value; saved(); renderJobplans(); };
-
-    // Weekends toggle
-    jpWE.checked = !!state._jpShowWeekends;
-    jpWE.onchange = ()=>{ pushHistory(); state._jpShowWeekends = !!jpWE.checked; saved(); renderJobplans(); };
-
-    // Week tabs
-    const max = Number(state.cycleWeeks||8);
-    tabs.innerHTML=''; for(let w=1; w<=max; w++){ const b=ce('button',{textContent:`week ${w}`}); if(w===Number(state.currentWeek||1)) b.classList.add('active'); b.onclick=()=>{ pushHistory(); state.currentWeek=w; saved(); renderJobplans(); }; tabs.appendChild(b); }
-
-    // Title header
-    const c = jpSelectedConsultant();
-    title.innerHTML = c ? `
-      <span class="pill">
-        <span class="dot" style="background:${c.color}"></span>
-        <span class="txt"><span class="init">${c.initials||''}</span><span class="sep">—</span><span class="name">Jobplan for ${c.name||'Consultant'}</span></span>
-      </span>` : '';
-
-    // Build tables
-    const days = state._jpShowWeekends ? ['Area','Mon','Tue','Wed','Thu','Fri','Sat','Sun'] : ['Area','Mon','Tue','Wed','Thu','Fri'];
-    const headHTML = `<thead><tr>${days.map(d=>`<th>${d}</th>`).join('')}</tr></thead>`;
-
-    function tableHTML(isDCC){
-      const areas = (state.areas||[]).filter(a=>isDCC ? a.type==='DCC' : a.type!=='DCC');
-      const wk = String(state.currentWeek||1);
-      const map = state.alloc[wk]||{};
-      const dKeys = days.slice(1);
-      const rows = areas.map(a=>{
-        const nameChip = `<span class="areachip" style="background:${a.color||'#eee'}">${a.name||''}</span>`;
-        const tds = dKeys.map(d=>{
-          const v = (map[a.id]||{})[d] || '';
-          if(!c || !v) return '<td></td>';
-          // match if value equals selected consultant key
-          if(v === c.id){ 
-            return `<td class="rota-cell"><div class="pillwrap"><span class="pill"><span class="dot" style="background:${c.color}"></span><span class="txt"><span class="init">${c.initials}</span><span class="sep">—</span><span class="name">${c.name}</span></span></span></div></td>`;
+    if(impAll) impAll.onchange=(e)=> importAll(e.target.files[0]);
+    if(expCsv) expCsv.onclick=()=>{
+      const header = ["week","type","area","session","day","assigned","initials","name","color_hex"];
+      const rows=[header];
+      for(let w=1; w<=state.cycleWeeks; w++){
+        state.areas.forEach(a=>{
+          for(let d=1; d<=7; d++){
+            const key=`${a.id}__week${w}__day${d}`;
+            const val=state.alloc[key]||"";
+            if(val && val.startsWith && val.startsWith("__ECL__")){
+              rows.push([w, a.type, a.name, (a.session||""), ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"][d-1], "ECL", "", "", ""]);
+            }else{
+              const c = state.consultants.find(x=>x.id===val);
+              rows.push([w, a.type, a.name, (a.session||""), ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"][d-1],
+                         c? (c.initials||"") : "", c? (c.name||"") : "", c? String(c.color||"").replace("#","") : ""]);
+            }
           }
-          return '<td></td>';
-        }).join('');
-        return `<tr><td>${nameChip}</td>${tds}</tr>`;
-      }).join('');
-      return headHTML + `<tbody>${rows}</tbody>`;
-    }
+        });
+      }
+      const csv = rows.map(r=>r.map(x=>{ x=(x==null)?"":String(x); return (/[,\n\"]/).test(x)? '\"'+x.replace(/\"/g,'\"\"')+'\"' : x; }).join(",")).join("\n");
+      const base = safeName(state.rotaTitle || 'barkeromatic');
+      download(csv, `${base}-rota-${timestamp()}.csv`, "text/csv");
+    };
+  });
 
-    tD.innerHTML = tableHTML(true);
-    tN.innerHTML = tableHTML(false);
+  function renderAll(){ bindSetup(); renderConsultants(); renderAreas(); renderWeekTabs(); renderWeekTables(); renderTitle(); }
+
+  // ---- Seed demo data on first run
+  if((state.consultants||[]).length===0 && (state.areas||[]).length===0){
+    state.consultants=[{id:crypto.randomUUID(),name:"Demo Consultant",initials:"DC",color:"#0EA5E9"}];
+    state.areas=[
+      {id:crypto.randomUUID(),type:"DCC",name:"Cardiac Theatre 1",session:"am",pa:1,color:"#C084FC"},
+      {id:crypto.randomUUID(),type:"DCC",name:"Cardiac Theatre 1",session:"pm",pa:1,color:"#C084FC"}
+    ];
+    save();
   }
-
-  // -------- Render all
-  function renderAll(){
-    bindSetup();
-    renderConsultants();
-    renderAreas();
-    renderWeekTabs();
-    renderWeekTables();
-    renderTitle();
-    renderJobplans();
-  }
-
-  // Export/Import top-bar
-  function exportAllJSON(){ const dump=JSON.stringify(state,null,2); const a=ce('a',{href:'data:application/json;charset=utf-8,'+encodeURIComponent(dump),download:'barkeromatic-export.json'}); document.body.appendChild(a); a.click(); a.remove(); }
-  function importAllJSON(e){
-    const f=e.target.files?.[0]; if(!f) return; const r=new FileReader();
-    r.onload=()=>{ try{ pushHistory(); state = Object.assign({}, def, JSON.parse(String(r.result))); saved(); renderAll(); toast('Imported.'); }catch(err){ alert('Import failed: '+err.message); } };
-    r.readAsText(f); e.target.value='';
-  }
-
-  // Init
   renderAll();
 })();
